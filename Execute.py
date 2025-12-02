@@ -28,7 +28,7 @@ warnings.filterwarnings("ignore")
 OWM_API_KEY = "807a92b34dc2c718ed7e2d4add298f84"
 CITY_NAME = "Hanoi"
 COUNTRY_CODE = "VN"
-MODEL_PATH = 'pump_control_model.pkl'
+MODEL_PATH = "pump_model_balanced.pkl"
 CSV_FILE = "history.csv" # File lịch sử mà Data.py ghi vào
 
 # ==========================================================
@@ -92,16 +92,56 @@ def lay_du_bao_thoi_tiet(city=CITY_NAME, api_key=OWM_API_KEY):
         return {"tong_mua_24h": round(rain_sum, 2)}
     except: return None
 
-def tai_model_va_du_bao(soil, hum, temp, light, rain, model_path=MODEL_PATH):
+def tai_model_va_du_bao(soil_moist, temp, air_humid, light, rain, 
+                        model_path='pump_model_balanced.pkl'):
+    """
+    Hàm dự báo độc lập:
+    - Không cần file 'soil_bins.pkl' -> Tự tính mức độ ẩm bằng công thức chia 20.
+    - Không cần file 'knn_imputer.pkl' -> Tự xử lý dữ liệu lỗi/thiếu.
+    """
     try:
+        # 1. Tải model (Chỉ cần duy nhất file này)
         model = joblib.load(model_path)
-        sev = (100 - hum) * temp
-        df = pd.DataFrame({'Soil_moisture':[soil], 'Temperature':[temp], 
-                           'Air_humidity':[hum], 'Light':[light], 
-                           'Rain':[rain], 'Severity':[sev]})
-        return int(model.predict(df)[0])
-    except: return None
 
+        # 3. TÁI TẠO ĐẶC TRƯNG (FEATURE ENGINEERING) - THỦ CÔNG
+        
+        # A. Binning Soil Moisture (Chia mức độ ẩm)
+        # Công thức: Lấy phần nguyên của (Độ ẩm / 20)
+        # Ví dụ: 34% / 20 = 1.7 -> Mức 1.
+        soil_level = int(soil_moist / 20)
+        
+        # Kẹp giá trị trong khoảng 0-4 (để tránh lỗi nếu độ ẩm > 100 hoặc < 0)
+        if soil_level > 4: soil_level = 4
+        if soil_level < 0: soil_level = 0
+
+        # B. Tính chỉ số sức ép môi trường (Env_Stress_Index)
+        # Công thức: (Nhiệt độ * (Ánh sáng + 1)) / (Độ ẩm KK + 1)
+        stress_index = (temp * (light + 1)) / (air_humid + 1)
+        
+        # 4. Tạo DataFrame đầu vào
+        # QUAN TRỌNG: Tên cột phải khớp 100% với lúc train model mới nhất
+        input_data = pd.DataFrame({
+            'Soil_Moisture_Level': [soil_level],  # Cột này giờ là số tự tính (0-4)
+            'Temperature':         [temp],
+            'Air_humidity':        [air_humid],
+            'Light':               [light],
+            'Rain':                [rain],
+            'Env_Stress_Index':    [stress_index] # Cột tự tính
+        })
+        
+        # 5. Dự đoán
+        prediction = model.predict(input_data)[0]
+        
+        # Lấy độ tin cậy
+        confidence = max(model.predict_proba(input_data)[0]) * 100
+        
+        return int(prediction), confidence
+
+    except FileNotFoundError:
+        return None, f"Lỗi: Không tìm thấy file model '{model_path}'"
+    except Exception as e:
+        return None, f"Lỗi hệ thống: {str(e)}"
+    
 def analyze_light_history(csv_file=CSV_FILE):
     """
     Phân tích độ sáng trung bình 7 ngày qua (Dùng vòng lặp for).
@@ -223,7 +263,7 @@ def run_option_2():
                 stt, msg = "ĐANG XỬ LÝ...", "Đang kiểm tra điều kiện..."
 
                 if data and weather:
-                    decision = tai_model_va_du_bao(data[2], data[1], data[0], data[3], weather['tong_mua_24h'])
+                    decision = tai_model_va_du_bao(data[2], data[0], 0, data[3], weather['tong_mua_24h'])[0]
                     if decision == 1:
                         send_data_to_blynk("V4", 1)
                         stt, msg = "✅ AI: ĐANG TƯỚI", "Chờ 1 phút..."
